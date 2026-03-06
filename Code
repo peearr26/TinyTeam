@@ -1,0 +1,821 @@
+# ============================================================
+# OhMyGAN v6.1 - АДАПТИВНЫЙ ТЕРМИНАТОР
+# "Работает с любым размером, любой памятью и не падает"
+# ============================================================
+
+# @title 1. 🚀 ИНИЦИАЛИЗАЦИЯ С ЗАЩИТОЙ
+import subprocess
+import sys
+import time
+import gc
+import warnings
+import psutil
+import json
+import logging
+import traceback
+from pathlib import Path
+from datetime import datetime
+from collections import deque
+import threading
+import queue
+import signal
+from contextlib import contextmanager
+import random
+import numpy as np
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import torch.optim as optim
+from torch.utils.data import Dataset, DataLoader
+import torchvision.transforms as T
+from torchvision.utils import make_grid
+from torchvision.datasets import CIFAR10, CIFAR100, ImageFolder
+import clip
+import matplotlib.pyplot as plt
+from tqdm.notebook import tqdm
+import math
+from einops import rearrange, repeat
+
+warnings.filterwarnings('ignore')
+
+# Глобальный флаг для остановки потоков
+STOP_THREADS = False
+
+@contextmanager
+def safe_cuda_context():
+    """Безопасный контекст для CUDA операций"""
+    try:
+        yield
+    except RuntimeError as e:
+        if "out of memory" in str(e):
+            print(f"💀 OOM: {e}")
+            torch.cuda.empty_cache()
+            # Пытаемся уменьшить потребление памяти
+            gc.collect()
+        else:
+            print(f"❌ Ошибка: {e}")
+            traceback.print_exc()
+
+# @title 2. ⚙️ КОНФИГУРАЦИЯ С ДИНАМИЧЕСКИМИ ПУТЯМИ
+@dataclass
+class Config:
+    """Конфиг с динамическим созданием папок"""
+    # Данные
+    dataset_type: str = 'cifar10'
+    batch_size: int = 32
+    img_size: int = 64
+    num_workers: int = 2
+    prefetch_factor: int = 2
+    max_images_in_memory: int = 10000  # Максимум картинок в RAM
+    
+    # Модель
+    nz: int = 100
+    gen_dim: int = 64
+    text_dim: int = 512
+    time_dim: int = 256
+    num_steps: int = 5
+    
+    # Обучение
+    epochs: int = 50
+    lr: float = 0.0002
+    lr_min: float = 0.00001
+    warmup_epochs: int = 2
+    
+    # Веса лоссов
+    r1_lambda: float = 1.0
+    recon_lambda: float = 0.1
+    clip_lambda: float = 0.05
+    gradient_clip: float = 1.0
+    
+    # Техническое
+    mixed_precision: bool = True
+    compile_model: bool = True
+    ema_decay: float = 0.999
+    save_every: int = 5
+    log_every: int = 10
+    seed: int = 42
+    
+    # Пути (будут созданы при изменении)
+    save_path: str = './models'
+    log_path: str = './logs'
+    checkpoint_path: str = None
+    
+    def __post_init__(self):
+        """Создает папки при инициализации"""
+        self._ensure_dirs()
+    
+    def _ensure_dirs(self):
+        """Гарантированно создает все нужные папки"""
+        for path in [self.save_path, self.log_path]:
+            Path(path).mkdir(parents=True, exist_ok=True)
+    
+    def update_paths(self, save_path=None, log_path=None):
+        """Обновляет пути и создает папки"""
+        if save_path:
+            self.save_path = save_path
+        if log_path:
+            self.log_path = log_path
+        self._ensure_dirs()
+        return self
+
+# Создаем конфиг
+config = Config()
+config.update_paths(
+    save_path='/content/drive/MyDrive/OhMyGAN_models' if 'drive' in sys.modules else './models',
+    log_path='./logs'
+)
+
+# @title 3. 📊 АДАПТИВНЫЙ ДАТАСЕТ (НЕ ГРУЗИТ ВСЁ В RAM)
+class AdaptiveImageDataset(Dataset):
+    """Датасет, который не убивает RAM"""
+    def __init__(self, config: Config):
+        self.config = config
+        self.cache = {}  # LRU cache для изображений
+        
+        # Трансформации
+        self.transform = T.Compose([
+            T.Resize(config.img_size),
+            T.CenterCrop(config.img_size),
+            T.RandomHorizontalFlip(),
+            T.ToTensor(),
+            T.Normalize([0.5, 0.5, 0.5], [0.5, 0.5, 0.5])
+        ])
+        
+        # Загружаем CIFAR-10
+        print(f"📦 Загрузка {config.dataset_type}...")
+        self.dataset = CIFAR10(root='./data', train=True, download=True)
+        
+        # Текстовые описания
+        self.class_texts = [
+            "a photo of an airplane", "a photo of an automobile", "a photo of a bird",
+            "a photo of a cat", "a photo of a deer", "a photo of a dog",
+            "a photo of a frog", "a photo of a horse", "a photo of a ship",
+            "a photo of a truck"
+        ]
+        
+        print(f"✅ Загружено {len(self.dataset)} изображений")
+    
+    def __len__(self):
+        return len(self.dataset)
+    
+    def __getitem__(self, idx):
+        # Проверяем кэш
+        if idx in self.cache:
+            img, label = self.cache[idx]
+        else:
+            # Грузим с диска
+            img, label = self.dataset[idx]
+            img = self.transform(img)
+            
+            # Кэшируем, если не превышен лимит
+            if len(self.cache) < self.config.max_images_in_memory:
+                self.cache[idx] = (img, label)
+        
+        text = self.class_texts[label]
+        return img, text
+    
+    def clear_cache(self):
+        """Очищает кэш для освобождения памяти"""
+        self.cache.clear()
+        gc.collect()
+
+# @title 4. 🧠 ПОЗИЦИОННЫЕ ЭМБЕДИНГИ (АДАПТИВНЫЕ)
+class AdaptivePositionalEncoding2D(nn.Module):
+    """2D позиционные эмбединги для любого размера"""
+    def __init__(self, dim, max_size=128):
+        super().__init__()
+        self.dim = dim
+        self.max_size = max_size
+        
+        # Предвычисляем для максимального размера
+        self.register_buffer('base_pe', self._create_base_pe(max_size))
+    
+    def _create_base_pe(self, size):
+        """Создает базовые эмбединги для максимального размера"""
+        y = torch.arange(size).float()
+        x = torch.arange(size).float()
+        grid_y, grid_x = torch.meshgrid(y, x, indexing='ij')
+        
+        # Нормализуем
+        grid_y = grid_y / size
+        grid_x = grid_x / size
+        
+        pe = torch.zeros(size * size, self.dim)
+        
+        for i in range(self.dim):
+            if i % 2 == 0:
+                pe[:, i] = torch.sin(2 * math.pi * grid_y.flatten() * (i // 2 + 1))
+            else:
+                pe[:, i] = torch.cos(2 * math.pi * grid_x.flatten() * (i // 2 + 1))
+        
+        return pe.view(1, size, size, self.dim).permute(0, 3, 1, 2)
+    
+    def forward(self, x):
+        """x: (B, C, H, W)"""
+        B, C, H, W = x.shape
+        
+        if H == self.base_pe.shape[2] and W == self.base_pe.shape[3]:
+            return self.base_pe
+        else:
+            # Интерполяция до нужного размера
+            return F.interpolate(self.base_pe, size=(H, W), mode='bilinear', align_corners=False)
+
+# @title 5. 🎯 ДИСКРИМИНАТОР (АДАПТИВНЫЙ К РАЗМЕРУ)
+class AdaptiveDiscriminator(nn.Module):
+    """Дискриминатор, работающий с любым разрешением"""
+    def __init__(self, input_size=64):
+        super().__init__()
+        self.input_size = input_size
+        
+        # Адаптивный вход
+        self.adaptive_pool = nn.AdaptiveAvgPool2d((input_size, input_size))
+        
+        # Основная сеть
+        self.conv1 = nn.Conv2d(3, 64, 4, 2, 1)
+        self.conv2 = nn.Conv2d(64, 128, 4, 2, 1)
+        self.conv3 = nn.Conv2d(128, 256, 4, 2, 1)
+        self.conv4 = nn.Conv2d(256, 512, 4, 2, 1)
+        
+        # Глобальный пул для адаптации к размеру
+        self.global_pool = nn.AdaptiveAvgPool2d((4, 4))
+        
+        # Головы
+        self.heads = nn.ModuleList([
+            nn.Sequential(
+                nn.Conv2d(512, 1, 4, 1, 0),
+                nn.Flatten()
+            ) for _ in range(6)
+        ])
+        
+        # Consistency head
+        self.consistency_head = nn.Sequential(
+            nn.AdaptiveAvgPool2d(1),
+            nn.Flatten(),
+            nn.Linear(512, 256),
+            nn.LeakyReLU(0.2),
+            nn.Linear(256, 1)
+        )
+    
+    def forward(self, steps):
+        """
+        steps: список из 6 картинок разного размера
+        """
+        B = steps[0].size(0)
+        
+        step_scores = []
+        features = []
+        
+        for i, img in enumerate(steps):
+            # Приводим к единому размеру
+            if img.shape[2] != self.input_size:
+                img = self.adaptive_pool(img)
+            
+            # Feature extraction
+            x = F.leaky_relu(self.conv1(img), 0.2)
+            x = F.leaky_relu(self.conv2(x), 0.2)
+            x = F.leaky_relu(self.conv3(x), 0.2)
+            x = F.leaky_relu(self.conv4(x), 0.2)
+            
+            # Приводим к фиксированному размеру для голов
+            x_pooled = self.global_pool(x)
+            features.append(x_pooled)
+            
+            # Своя голова
+            score = self.heads[i](x_pooled)
+            step_scores.append(score.view(B, 1))
+        
+        # Consistency
+        avg_features = torch.stack(features).mean(dim=0)
+        consistency = self.consistency_head(avg_features)
+        
+        return step_scores, consistency
+
+# @title 6. 🔧 ТРЕНЕР С GRACEFUL DEGRADATION
+class ResilientTrainer:
+    """Тренер, который не падает, а адаптируется"""
+    def __init__(self, config: Config, device):
+        self.config = config
+        self.device = device
+        self.step = 0
+        self.epoch = 0
+        self.stop_training = False
+        
+        # Устанавливаем обработчик сигналов
+        signal.signal(signal.SIGINT, self._signal_handler)
+        
+        # Логирование
+        self._setup_logging()
+        
+        # Загружаем CLIP
+        self.clip = self._load_clip_safe()
+        
+        # Создаем сети
+        self.G = self._create_generator()
+        self.D = AdaptiveDiscriminator(config.img_size).to(device)
+        
+        # EMA
+        self.G_ema = Generator(config).to(device)
+        self.G_ema.load_state_dict(self.G.state_dict())
+        
+        # Оптимизаторы
+        self.g_opt = optim.Adam(self.G.parameters(), lr=config.lr, betas=(0.5, 0.999))
+        self.d_opt = optim.Adam(self.D.parameters(), lr=config.lr, betas=(0.5, 0.999))
+        
+        # Schedulers
+        self.g_sched = optim.lr_scheduler.CosineAnnealingLR(self.g_opt, config.epochs, config.lr_min)
+        self.d_sched = optim.lr_scheduler.CosineAnnealingLR(self.d_opt, config.epochs, config.lr_min)
+        
+        # Mixed precision
+        self.scaler = torch.cuda.amp.GradScaler(enabled=config.mixed_precision)
+        
+        self.criterion = nn.BCEWithLogitsLoss()
+        
+        # Буферы
+        self.metrics = deque(maxlen=1000)
+        self.error_log = deque(maxlen=100)
+        
+        # Счетчик OOM для адаптации
+        self.oom_count = 0
+        self.current_batch_size = config.batch_size
+        
+        logger.info("Trainer initialized")
+    
+    def _signal_handler(self, sig, frame):
+        """Обработка Ctrl+C"""
+        print("\n⏸️ Получен сигнал остановки, сохраняем...")
+        self.stop_training = True
+    
+    def _setup_logging(self):
+        """Настройка логирования"""
+        log_file = f'{self.config.log_path}/training_{datetime.now():%Y%m%d_%H%M%S}.log'
+        logging.basicConfig(
+            filename=log_file,
+            level=logging.INFO,
+            format='%(asctime)s - %(levelname)s - %(message)s'
+        )
+        global logger
+        logger = logging.getLogger(__name__)
+    
+    def _create_generator(self):
+        """Создает генератор с обработкой ошибок компиляции"""
+        G = Generator(self.config).to(self.device)
+        
+        if self.config.compile_model and hasattr(torch, 'compile'):
+            try:
+                G = torch.compile(G, mode='reduce-overhead', 
+                                 backend='inductor',
+                                 options={'triton.cudagraphs': True})
+                logger.info("Generator compiled")
+            except Exception as e:
+                logger.warning(f"Compilation failed: {e}")
+        
+        return G
+    
+    def _load_clip_safe(self):
+        """Загрузка CLIP с fallback"""
+        try:
+            model, _ = clip.load("ViT-B/32", device=self.device)
+            model = model.float().eval()
+            for p in model.parameters():
+                p.requires_grad = False
+            
+            # Тест
+            test_tokens = clip.tokenize(["test"]).to(self.device)
+            with torch.no_grad():
+                test_embeds = model.encode_text(test_tokens)
+                if torch.isnan(test_embeds).any():
+                    raise ValueError("CLIP produces NaN")
+            
+            logger.info("CLIP loaded")
+            return model
+        except Exception as e:
+            logger.warning(f"CLIP failed: {e}")
+            return None
+    
+    def _check_nan_inf(self, tensor, name):
+        """Проверка на NaN/Inf"""
+        if tensor is None:
+            return True
+        if torch.isnan(tensor).any():
+            logger.error(f"NaN in {name}")
+            self.error_log.append(f"NaN in {name}")
+            return True
+        if torch.isinf(tensor).any():
+            logger.error(f"Inf in {name}")
+            self.error_log.append(f"Inf in {name}")
+            return True
+        return False
+    
+    def _handle_oom(self, e):
+        """Обработка OOM с адаптацией"""
+        self.oom_count += 1
+        logger.error(f"OOM #{self.oom_count}: {e}")
+        
+        # Уменьшаем батч
+        self.current_batch_size = max(1, self.current_batch_size // 2)
+        logger.info(f"Reducing batch size to {self.current_batch_size}")
+        
+        # Чистим память
+        torch.cuda.empty_cache()
+        gc.collect()
+        
+        # Если слишком много OOM, сохраняем и выходим
+        if self.oom_count > 5:
+            logger.error("Too many OOMs, stopping training")
+            self.stop_training = True
+    
+    def train_step(self, real_imgs, texts):
+        """Один шаг обучения с защитой"""
+        if self.stop_training:
+            return None
+        
+        # Адаптивный батч
+        B = min(real_imgs.size(0), self.current_batch_size)
+        real_imgs = real_imgs[:B]
+        texts = texts[:B]
+        
+        # Проверка входных данных
+        if self._check_nan_inf(real_imgs, "real_imgs"):
+            return None
+        
+        # Text embeddings
+        try:
+            with torch.no_grad():
+                if self.clip is not None:
+                    tokens = clip.tokenize(texts, truncate=True).to(self.device)
+                    text_embeds = self.clip.encode_text(tokens)
+                    text_embeds = F.normalize(text_embeds, dim=-1)
+                    
+                    if self._check_nan_inf(text_embeds, "text_embeds"):
+                        text_embeds = torch.randn(B, self.config.text_dim).to(self.device)
+                else:
+                    text_embeds = torch.randn(B, self.config.text_dim).to(self.device)
+        except Exception as e:
+            logger.error(f"Text encoding failed: {e}")
+            text_embeds = torch.randn(B, self.config.text_dim).to(self.device)
+        
+        z = torch.randn(B, self.config.nz).to(self.device)
+        
+        # ========== DISCRIMINATOR ==========
+        self.d_opt.zero_grad(set_to_none=True)
+        
+        try:
+            with safe_cuda_context():
+                with torch.cuda.amp.autocast(enabled=self.config.mixed_precision):
+                    # Real steps с разными уровнями шума
+                    real_steps = self._create_noisy_steps(real_imgs)
+                    
+                    real_imgs.requires_grad_()
+                    real_step_scores, real_consistency = self.D(real_steps)
+                    
+                    # R1 penalty
+                    r1 = self._r1_penalty(real_step_scores, real_imgs)
+                    
+                    # Fake
+                    with torch.no_grad():
+                        fake = self.G(z, text_embeds)
+                        fake_steps = self._create_noisy_steps(fake)
+                    
+                    fake_step_scores, fake_consistency = self.D(fake_steps)
+                    
+                    # D loss
+                    real_labels = torch.ones(B, 1).to(self.device)
+                    fake_labels = torch.zeros(B, 1).to(self.device)
+                    
+                    d_loss = 0
+                    for real_score, fake_score in zip(real_step_scores, fake_step_scores):
+                        d_loss += self.criterion(real_score, real_labels)
+                        d_loss += self.criterion(fake_score, fake_labels)
+                    
+                    d_loss += self.criterion(real_consistency, real_labels)
+                    d_loss += self.criterion(fake_consistency, fake_labels)
+                    d_loss = d_loss / 7 + self.config.r1_lambda * r1
+                    
+                    if self._check_nan_inf(d_loss, "d_loss"):
+                        return None
+                
+                self.scaler.scale(d_loss).backward()
+                
+                if self.config.gradient_clip > 0:
+                    self.scaler.unscale_(self.d_opt)
+                    torch.nn.utils.clip_grad_norm_(self.D.parameters(), self.config.gradient_clip)
+                
+                self.scaler.step(self.d_opt)
+                
+        except RuntimeError as e:
+            if "out of memory" in str(e):
+                self._handle_oom(e)
+                return None
+            else:
+                logger.error(f"D step error: {e}")
+                traceback.print_exc()
+                return None
+        
+        # ========== GENERATOR ==========
+        self.g_opt.zero_grad(set_to_none=True)
+        
+        try:
+            with safe_cuda_context():
+                with torch.cuda.amp.autocast(enabled=self.config.mixed_precision):
+                    fake = self.G(z, text_embeds)
+                    fake_steps = self._create_noisy_steps(fake)
+                    fake_step_scores, fake_consistency = self.D(fake_steps)
+                    
+                    # GAN loss
+                    g_loss = 0
+                    for fake_score in fake_step_scores:
+                        g_loss += self.criterion(fake_score, real_labels)
+                    g_loss += self.criterion(fake_consistency, real_labels)
+                    g_loss = g_loss / 7
+                    
+                    # Reconstruction loss
+                    recon_loss = F.l1_loss(fake, real_imgs)
+                    
+                    # CLIP loss
+                    clip_loss = 0
+                    if self.clip is not None:
+                        clip_sim = self._clip_similarity(fake, text_embeds)
+                        clip_loss = (1 - clip_sim) * self.config.clip_lambda
+                    
+                    total_g_loss = g_loss + self.config.recon_lambda * recon_loss + clip_loss
+                    
+                    if self._check_nan_inf(total_g_loss, "g_loss"):
+                        return None
+                
+                self.scaler.scale(total_g_loss).backward()
+                
+                if self.config.gradient_clip > 0:
+                    self.scaler.unscale_(self.g_opt)
+                    torch.nn.utils.clip_grad_norm_(self.G.parameters(), self.config.gradient_clip)
+                
+                self.scaler.step(self.g_opt)
+                self.scaler.update()
+                
+        except RuntimeError as e:
+            if "out of memory" in str(e):
+                self._handle_oom(e)
+                return None
+            else:
+                logger.error(f"G step error: {e}")
+                traceback.print_exc()
+                return None
+        
+        # Update EMA
+        self._update_ema()
+        
+        # Clean up
+        real_imgs.detach_()
+        
+        # Metrics
+        self.step += 1
+        metrics = {
+            'd_loss': d_loss.item(),
+            'g_loss': g_loss.item(),
+            'recon': recon_loss.item(),
+            'clip': clip_sim.item() if self.clip else 0,
+            'r1': r1.item(),
+            'lr': self.g_opt.param_groups[0]['lr'],
+            'batch_size': B
+        }
+        self.metrics.append(metrics)
+        
+        # Логирование
+        if self.step % self.config.log_every == 0:
+            log_msg = f"Step {self.step}: " + ", ".join(f"{k}={v:.3f}" for k, v in metrics.items())
+            logger.info(log_msg)
+            print(log_msg)
+        
+        return metrics
+    
+    def _create_noisy_steps(self, img):
+        """Создает шаги с разным уровнем шума для обучения"""
+        steps = []
+        
+        for i in range(6):
+            t = i / 5.0  # Разный шум для каждого шага
+            noise = torch.randn_like(img)
+            alpha = torch.cos(t * math.pi / 2)
+            noisy_img = alpha * img + (1 - alpha) * noise
+            steps.append(noisy_img)
+        
+        return steps
+    
+    def _r1_penalty(self, real_preds, real_img):
+        """R1 penalty для всех выходов"""
+        grad_penalty = 0
+        n_terms = 0
+        
+        for pred in real_preds:
+            grad_real, = torch.autograd.grad(
+                outputs=pred.sum(),
+                inputs=real_img,
+                create_graph=True,
+                retain_graph=True
+            )
+            gp = grad_real.pow(2).view(grad_real.size(0), -1).sum(1).mean()
+            grad_penalty += gp
+            n_terms += 1
+        
+        return grad_penalty / max(n_terms, 1)
+    
+    def _clip_similarity(self, images, text_embeds):
+        """CLIP similarity с защитой"""
+        try:
+            img = F.interpolate(images, size=(224, 224), mode='bilinear', align_corners=False)
+            img = (img + 1) / 2
+            
+            mean = torch.tensor([0.48145466, 0.4578275, 0.40821073]).view(1, 3, 1, 1).to(self.device)
+            std = torch.tensor([0.26862954, 0.26130258, 0.27577711]).view(1, 3, 1, 1).to(self.device)
+            img = (img - mean) / std
+            
+            with torch.no_grad():
+                img_features = self.clip.encode_image(img)
+                img_features = F.normalize(img_features, dim=-1)
+            
+            return (img_features * text_embeds).sum(dim=1).mean()
+        except Exception as e:
+            logger.warning(f"CLIP similarity failed: {e}")
+            return torch.tensor(0.0).to(self.device)
+    
+    def _update_ema(self):
+        """EMA update"""
+        with torch.no_grad():
+            for ema_p, p in zip(self.G_ema.parameters(), self.G.parameters()):
+                ema_p.copy_(self.config.ema_decay * ema_p + (1 - self.config.ema_decay) * p)
+    
+    def save(self, path, epoch=None):
+        """Сохранение с состоянием"""
+        if epoch is not None:
+            self.epoch = epoch
+        
+        state = {
+            'step': self.step,
+            'epoch': self.epoch,
+            'G': self.G.state_dict(),
+            'G_ema': self.G_ema.state_dict(),
+            'D': self.D.state_dict(),
+            'g_opt': self.g_opt.state_dict(),
+            'd_opt': self.d_opt.state_dict(),
+            'scaler': self.scaler.state_dict(),
+            'metrics': list(self.metrics),
+            'config': self.config,
+            'oom_count': self.oom_count,
+            'current_batch_size': self.current_batch_size,
+            'random_state': random.getstate(),
+            'numpy_state': np.random.get_state(),
+            'torch_state': torch.get_rng_state(),
+            'cuda_state': torch.cuda.get_rng_state() if torch.cuda.is_available() else None
+        }
+        
+        torch.save(state, path)
+        logger.info(f"Saved checkpoint to {path}")
+    
+    def load(self, path):
+        """Загрузка с восстановлением"""
+        if os.path.exists(path):
+            data = torch.load(path)
+            self.step = data['step']
+            self.epoch = data['epoch']
+            self.G.load_state_dict(data['G'])
+            self.G_ema.load_state_dict(data['G_ema'])
+            self.D.load_state_dict(data['D'])
+            self.g_opt.load_state_dict(data['g_opt'])
+            self.d_opt.load_state_dict(data['d_opt'])
+            self.scaler.load_state_dict(data['scaler'])
+            self.metrics.extend(data['metrics'])
+            self.oom_count = data.get('oom_count', 0)
+            self.current_batch_size = data.get('current_batch_size', self.config.batch_size)
+            
+            # Random state
+            random.setstate(data['random_state'])
+            np.random.set_state(data['numpy_state'])
+            torch.set_rng_state(data['torch_state'])
+            if torch.cuda.is_available() and data.get('cuda_state') is not None:
+                torch.cuda.set_rng_state(data['cuda_state'])
+            
+            logger.info(f"Loaded checkpoint from {path}")
+            return True
+        return False
+
+# @title 7. 🚀 ЗАПУСК С ЗАЩИТОЙ
+device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+print(f"🔥 Device: {device}")
+
+# Датасет
+dataset = AdaptiveImageDataset(config)
+dataloader = DataLoader(
+    dataset,
+    batch_size=config.batch_size,
+    shuffle=True,
+    num_workers=config.num_workers,
+    pin_memory=True,
+    prefetch_factor=config.prefetch_factor,
+    persistent_workers=True
+)
+
+# Тренер
+trainer = ResilientTrainer(config, device)
+
+# Автовосстановление
+checkpoint_path = os.path.join(config.save_path, 'latest.pth')
+if trainer.load(checkpoint_path):
+    print(f"🔄 Восстановлено с шага {trainer.step}, эпохи {trainer.epoch}")
+    start_epoch = trainer.epoch
+else:
+    start_epoch = 0
+
+# Тестовые промпты
+test_prompts = ["a cat", "a car", "a landscape", "a portrait"]
+
+# Основной цикл
+print("\n" + "="*50)
+print("🔥 НАЧАЛО ОБУЧЕНИЯ")
+print("="*50)
+
+try:
+    for epoch in range(start_epoch, config.epochs):
+        if trainer.stop_training:
+            break
+            
+        trainer.epoch = epoch
+        print(f"\n📅 Эпоха {epoch+1}/{config.epochs}")
+        
+        # Warmup
+        if epoch < config.warmup_epochs:
+            lr_scale = min(1., (epoch + 1) / config.warmup_epochs)
+            for pg in trainer.g_opt.param_groups:
+                pg['lr'] = config.lr * lr_scale
+        
+        pbar = tqdm(dataloader, desc=f"Epoch {epoch+1}")
+        for batch_idx, (real_imgs, texts) in enumerate(pbar):
+            if trainer.stop_training:
+                break
+                
+            real_imgs = real_imgs.to(device, non_blocking=True)
+            
+            metrics = trainer.train_step(real_imgs, texts)
+            
+            if metrics:
+                pbar.set_postfix({
+                    'D': f"{metrics['d_loss']:.2f}",
+                    'G': f"{metrics['g_loss']:.2f}",
+                    'clip': f"{metrics['clip']:.2f}",
+                    'bs': metrics['batch_size']
+                })
+            
+            # Визуализация
+            if batch_idx % 200 == 0 and metrics and not trainer.stop_training:
+                trainer.G_ema.eval()
+                with torch.no_grad():
+                    z = torch.randn(4, config.nz).to(device)
+                    if trainer.clip:
+                        tokens = clip.tokenize(test_prompts).to(device)
+                        text_embeds = trainer.clip.encode_text(tokens)
+                        text_embeds = F.normalize(text_embeds, dim=-1)
+                    else:
+                        text_embeds = torch.randn(4, config.text_dim).to(device)
+                    
+                    samples = trainer.G_ema(z, text_embeds)
+                    
+                    fig, axes = plt.subplots(1, 4, figsize=(12, 3))
+                    for i, ax in enumerate(axes):
+                        img = (samples[i].cpu().permute(1,2,0).numpy() + 1) / 2
+                        ax.imshow(np.clip(img, 0, 1))
+                        ax.set_title(test_prompts[i][:20])
+                        ax.axis('off')
+                    plt.suptitle(f"Epoch {epoch+1}, Step {trainer.step}")
+                    plt.show()
+                trainer.G_ema.train()
+        
+        # Update schedulers
+        if epoch >= config.warmup_epochs:
+            trainer.g_sched.step()
+            trainer.d_sched.step()
+        
+        # Save checkpoint
+        trainer.save(checkpoint_path, epoch+1)
+        
+        # Clean cache
+        dataset.clear_cache()
+        torch.cuda.empty_cache()
+        gc.collect()
+
+except KeyboardInterrupt:
+    print("\n⏸️ Прервано пользователем, сохраняем...")
+    trainer.save(checkpoint_path, trainer.epoch)
+    print("✅ Сохранено")
+except Exception as e:
+    print(f"\n❌ Ошибка: {e}")
+    traceback.print_exc()
+    trainer.save(checkpoint_path, trainer.epoch)
+    print("✅ Сохранено перед падением")
+
+# Save final
+if not trainer.stop_training:
+    trainer.save(os.path.join(config.save_path, 'final.pth'), config.epochs)
+    print("\n✅ ОБУЧЕНИЕ ЗАВЕРШЕНО!")
+
+# Останавливаем потоки
+STOP_THREADS = True
+
